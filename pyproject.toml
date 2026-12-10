@@ -1,0 +1,60 @@
+[project]
+name = "xfc-cli"
+version = "0.1.0"
+description = "XFileConverter command-line interface"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13"
+authors = [{ name = "XFileConverter contributors" }]
+# Python packages this module needs at runtime. The manager installs them into this
+# module's own environment. Never list other XFC modules here; use [tool.xfc.requires].
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/XFileConverter/xfc-cli"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "xfc-core",  # provided by the manager at runtime; installed here only for development
+]
+
+[tool.uv.sources]
+xfc-core = { git = "https://github.com/XFileConverter/xfc-core", branch = "main" }
+
+[build-system]
+requires = ["uv_build>=0.13,<1"]
+build-backend = "uv_build"
+
+# ---------------------------------------------------------------------------
+# XFileConverter manifest (schema 1). Reference: xfc-docs/conventions.md
+# ---------------------------------------------------------------------------
+[tool.xfc]
+schema = 1
+id = "entry.cli"
+kind = "entrypoint"
+platforms = ["linux", "macos", "windows"]
+
+[tool.xfc.requires]
+"xfc.core" = ">=0.1,<1"
+
+[tool.xfc.entrypoint]
+launcher = "xfc-cli"
+target = "xfc_cli.main:run"
+windowed = false
+
+# Persistent per-module settings, stored in <root>/config/entry.cli.toml.
+# [tool.xfc.config]
+# schema-version = 1
+# [tool.xfc.config.fields]
+# example = { type = "int", default = 1, label = "Example setting" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
