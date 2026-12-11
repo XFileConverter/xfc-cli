@@ -308,10 +308,12 @@ def _info(m, module_id: str) -> int:  # type: ignore[no-untyped-def]
         reqs = ", ".join(f"{k} {v}" for k, v in sorted(info.manifest.requires.items()))
         print(f"  requires:    {reqs or '-'}")
         convs = [
-            f"{'/'.join(c.sources)} → {'/'.join(c.targets)}" for c in info.manifest.conversions
+            f"{', '.join(c.sources)} → {', '.join(c.targets)}" for c in info.manifest.conversions
         ]
         if convs:
-            print(f"  converts:    {'; '.join(convs)}")
+            print("  converts:")
+            for line in convs:
+                print(f"    {line}")
     return 0
 
 
