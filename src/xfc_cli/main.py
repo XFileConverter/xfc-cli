@@ -18,6 +18,7 @@ from xfc_core import config as xconfig
 from xfc_core.engine import ConversionReport, Engine, ProgressEvent
 from xfc_core.errors import NoRouteError, XfcError
 from xfc_core.root import Root
+from xfc_core.secrets import is_reference
 
 from . import modules as mod_cmds
 
@@ -310,6 +311,8 @@ def cmd_config(root: Root, args: argparse.Namespace) -> int:
                 if args.module:
                     print(f"{m.id} has no settings")
                 continue
+            # settings stored by an older version: the module migrates them with its own hook
+            xconfig.migrate_in_module(root, m.manifest)
             values = xconfig.load_config(root, m.manifest)
             schema = m.manifest.config.fields
             shown = schema.redact(values)
@@ -321,12 +324,23 @@ def cmd_config(root: Root, args: argparse.Namespace) -> int:
     if m.manifest.config is None:
         raise XfcError(f"{m.id} has no settings")
     schema = m.manifest.config.fields
+    xconfig.migrate_in_module(root, m.manifest)
     if args.action == "get":
         if args.key not in schema:
             raise XfcError(f"{m.id} has no setting {args.key!r}")
         print(schema.redact(xconfig.load_config(root, m.manifest))[args.key])
     elif args.action == "set":
-        xconfig.set_value(root, m.manifest, args.key, args.value)
+        value = xconfig.set_value(root, m.manifest, args.key, args.value)
+        field = schema.fields[args.key]
+        if field.secret and value and not is_reference(value):
+            print(
+                f"{PROG}: warning: {args.key} is stored in plain text in "
+                f"{root.config_file(m.id)}; store a reference instead, e.g.\n"
+                f"  {PROG} modules secret set NAME   (then)   "
+                f"{PROG} config set {m.id} {args.key} secret:NAME\n"
+                "  or env:VARIABLE / file:PATH",
+                file=sys.stderr,
+            )
     elif args.action == "reset":
         xconfig.reset_value(root, m.manifest, args.key)
     return 0

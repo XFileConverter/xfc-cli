@@ -38,7 +38,7 @@ kind = "entrypoint"
 platforms = ["linux", "macos", "windows"]
 
 [tool.xfc.requires]
-"xfc.core" = ">=0.2,<1"
+"xfc.core" = ">=0.5,<1"
 "xfc.manager" = ">=0.3,<1"
 
 [tool.xfc.entrypoint]
