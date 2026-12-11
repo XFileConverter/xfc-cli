@@ -39,7 +39,7 @@ platforms = ["linux", "macos", "windows"]
 
 [tool.xfc.requires]
 "xfc.core" = ">=0.2,<1"
-"xfc.manager" = ">=0.1,<1"
+"xfc.manager" = ">=0.3,<1"
 
 [tool.xfc.entrypoint]
 launcher = "xfc-cli"

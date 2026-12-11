@@ -181,17 +181,17 @@ def cmd_modules(root: Root, args: argparse.Namespace) -> int:
             return _info(m, args.module)
         case "check":
             plan = m.plan_update(args.modules or None)
-            if not plan.changes:
+            if not plan:
                 print("everything is up to date")
             _print_plan(plan)
-            _remember_check(root, [c.id for c in plan.changes])
+            _remember_check(root, [c.id for c in plan.changes] + [r.id for r in plan.runtime])
             _warn_catalog(m)
         case "install" | "update":
             if action == "install":
                 plan = m.plan_install(args.specs)
             else:
                 plan = m.plan_update(args.modules or None)
-            if not plan.changes:
+            if not plan:
                 print("nothing to do" if action == "install" else "everything is up to date")
                 _print_plan(plan)
                 return 0
