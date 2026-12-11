@@ -17,10 +17,12 @@ Repository = "https://github.com/XFileConverter/xfc-cli"
 dev = [
     "pytest>=8",
     "xfc-core",  # provided by the manager at runtime; installed here only for development
+    "xfc-manager",  # likewise (required in [tool.xfc.requires] for `xfc modules`)
 ]
 
 [tool.uv.sources]
 xfc-core = { git = "https://github.com/XFileConverter/xfc-core", branch = "main" }
+xfc-manager = { git = "https://github.com/XFileConverter/xfc-manager", branch = "main" }
 
 [build-system]
 requires = ["uv_build>=0.13,<1"]
@@ -36,7 +38,8 @@ kind = "entrypoint"
 platforms = ["linux", "macos", "windows"]
 
 [tool.xfc.requires]
-"xfc.core" = ">=0.1,<1"
+"xfc.core" = ">=0.2,<1"
+"xfc.manager" = ">=0.1,<1"
 
 [tool.xfc.entrypoint]
 launcher = "xfc-cli"

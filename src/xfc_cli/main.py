@@ -16,8 +16,10 @@ from pathlib import Path
 
 from xfc_core import config as xconfig
 from xfc_core.engine import ConversionReport, Engine, ProgressEvent
-from xfc_core.errors import XfcError
+from xfc_core.errors import NoRouteError, XfcError
 from xfc_core.root import Root
+
+from . import modules as mod_cmds
 
 PROG = "xfc"
 
@@ -70,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("source", metavar="FROM")
     p.add_argument("target", metavar="TO")
 
-    p = sub.add_parser("modules", help="list installed modules")
+    mod_cmds.add_parser(sub)
 
     p = sub.add_parser("config", help="show or change module settings")
     csub = p.add_subparsers(dest="action", metavar="ACTION", required=True)
@@ -95,18 +97,32 @@ def run(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 0
+    notice = None
     try:
         root = Root.from_env()
+        if args.command == "modules":
+            return mod_cmds.cmd_modules(root, args)
+        if not getattr(args, "quiet", False) and sys.stderr.isatty():
+            notice = mod_cmds.UpdateNotice(root)
         if args.command == "config":
             return cmd_config(root, args)
         with Engine(root) as engine:
             return COMMANDS[args.command](engine, args)
+    except NoRouteError as e:
+        print(f"{PROG}: error: {e}", file=sys.stderr)
+        hint = mod_cmds.install_hint(root, e.source, e.target)
+        if hint:
+            print(f"{PROG}: {hint}", file=sys.stderr)
+        return 1
     except XfcError as e:
         print(f"{PROG}: error: {e}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print(f"{PROG}: interrupted", file=sys.stderr)
         return 130
+    finally:
+        if notice is not None:
+            notice.finish()
 
 
 # ---- convert --------------------------------------------------------------------------------
@@ -191,6 +207,10 @@ def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
             except XfcError as e:
                 progress.clear()
                 print(f"{PROG}: {name}: {e}", file=sys.stderr)
+                if isinstance(e, NoRouteError):
+                    hint = mod_cmds.install_hint(engine.root, e.source, e.target)
+                    if hint:
+                        print(f"{PROG}: {hint}", file=sys.stderr)
                 failures += 1
                 continue
             except KeyboardInterrupt:
@@ -278,16 +298,6 @@ def cmd_routes(engine: Engine, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_modules(engine: Engine, args: argparse.Namespace) -> int:
-    rows = [("MODULE", "VERSION", "KIND", "SOURCE")]
-    for m in sorted(engine.modules, key=lambda m: m.id):
-        rows.append((m.id, m.version, m.manifest.kind, m.record.source))
-    _table(rows)
-    for module_id, problem in engine.modules.problems.items():
-        print(f"broken: {module_id}: {problem}", file=sys.stderr)
-    return 0
-
-
 def cmd_config(root: Root, args: argparse.Namespace) -> int:
     from xfc_core.modules import ModuleSet
     from xfc_core.state import Snapshot
@@ -327,5 +337,4 @@ COMMANDS = {
     "detect": cmd_detect,
     "formats": cmd_formats,
     "routes": cmd_routes,
-    "modules": cmd_modules,
 }

@@ -72,6 +72,7 @@ source = { editable = "." }
 dev = [
     { name = "pytest" },
     { name = "xfc-core" },
+    { name = "xfc-manager" },
 ]
 
 [package.metadata]
@@ -80,9 +81,15 @@ dev = [
 dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "xfc-core", git = "https://github.com/XFileConverter/xfc-core?branch=main" },
+    { name = "xfc-manager", git = "https://github.com/XFileConverter/xfc-manager?branch=main" },
 ]
 
 [[package]]
 name = "xfc-core"
 version = "0.1.0"
-source = { git = "https://github.com/XFileConverter/xfc-core?branch=main#d5a9884748123da761e0bd6392c819797ff3a571" }
+source = { git = "https://github.com/XFileConverter/xfc-core?branch=main#4b5472c74032f4f2174ae062d881f56d7137c21d" }
+
+[[package]]
+name = "xfc-manager"
+version = "0.1.0"
+source = { git = "https://github.com/XFileConverter/xfc-manager?branch=main#279fc83bbd79a4b4d04002db2a7d8f03a914e357" }
