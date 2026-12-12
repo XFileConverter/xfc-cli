@@ -344,3 +344,49 @@ def test_check_exit_code_offline(root: Path, registry: Registry, capsys) -> None
     assert run(["modules", "check"]) == 0
     assert "offline" in out(capsys)
     assert run(["modules", "check", "--exit-code"]) == 1
+
+
+def test_update_prompt(root: Path, registry: Registry, capsys, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    registry.publish("conv.rev", "1.0.0")
+    run(["modules", "install", "conv.rev", "-y"])
+    registry.publish("conv.rev", "1.1.0")
+    (root / "cache" / "xfc.manager" / "update-check.json").unlink()
+    capsys.readouterr()
+    monkeypatch.setattr(mod_cmds, "_interactive", lambda: True)
+    answers = iter(["n", "y"])
+    asked: list[str] = []
+
+    def fake_input(prompt: str) -> str:
+        asked.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    notice = mod_cmds.UpdateNotice(mod_cmds.Root(root))
+    notice.finish(ask=True)  # declined
+    text = out(capsys)
+    assert len(asked) == 1 and "Install now?" in asked[0]
+    assert "conv.rev  1.0.0 → 1.1.0" in text and "ask_to_update false" in text
+    # the same version is not asked about again: one line instead
+    mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=True)
+    assert len(asked) == 1 and "1 update available" in out(capsys)
+    # a newer version asks again; yes installs it
+    registry.publish("conv.rev", "1.2.0")
+    (root / "cache" / "xfc.manager" / "update-check.json").unlink()
+    mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=True)
+    assert len(asked) == 2
+    assert "installed conv.rev@1.2.0" in out(capsys)
+    # nothing left to announce
+    mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=True)
+    assert out(capsys) == ""
+
+
+def test_update_prompt_off(root: Path, registry: Registry, capsys, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    registry.publish("conv.rev", "1.0.0")
+    run(["modules", "install", "conv.rev", "-y"])
+    registry.publish("conv.rev", "1.1.0")
+    (root / "cache" / "xfc.manager" / "update-check.json").unlink()
+    capsys.readouterr()
+    monkeypatch.setattr(mod_cmds, "_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked"))
+    mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=False)
+    assert "1 update available: xfc-cli modules update" in out(capsys)

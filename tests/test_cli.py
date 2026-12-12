@@ -158,3 +158,80 @@ def test_no_root(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[
     monkeypatch.delenv("XFC_ROOT", raising=False)
     assert run(["formats"]) == 1
     assert "XFC_ROOT" in capsys.readouterr().err
+
+
+def test_colors(root: Path, txt: Path, capsys: pytest.CaptureFixture[str], monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    assert run(["--color", "always", "convert", str(txt), "-t", "out"]) == 0
+    assert "\033[" in capsys.readouterr().out
+    assert run(["--color", "never", "convert", str(txt), "-t", "out", "--overwrite"]) == 0
+    assert "\033[" not in capsys.readouterr().out
+    # the CLI's own setting, overridden by --color
+    (root / "config").mkdir(exist_ok=True)
+    (root / "config" / "entry.cli.toml").write_text('schema-version = 1\ncolor = "always"\n')
+    assert run(["formats"]) == 0
+    assert "\033[" in capsys.readouterr().out
+    assert run(["--color", "never", "formats"]) == 0
+    assert "\033[" not in capsys.readouterr().out
+    # a bad value falls back to the default instead of failing every command
+    (root / "config" / "entry.cli.toml").write_text('schema-version = 1\ncolor = "pink"\n')
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert run(["formats"]) == 0
+    assert "\033[" not in capsys.readouterr().out
+
+
+def test_report_and_summary(root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+    a.write_text("a")
+    b.write_text("b")
+    (tmp_path / "b.out").write_text("in the way")
+    assert run(["convert", str(a), str(b), "-t", "out"]) == 1
+    c = capsys.readouterr()
+    assert "a.txt → " in c.out and "1 B → 2 B" in c.out
+    assert "b.txt: error: " in c.err and "already exists" in c.err
+    assert "1 converted, 1 failed" in c.err
+
+
+def test_did_you_mean(root: Path, txt: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert run(["convert", str(txt), "-t", "outt"]) == 1
+    assert "did you mean out?" in capsys.readouterr().err
+    assert run(["routes", "txt", "text/x-ou"]) == 1
+    assert "did you mean text/x-out?" in capsys.readouterr().err
+
+
+def test_version(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import xfc_cli
+
+    assert run(["--version"]) == 0
+    text = capsys.readouterr().out
+    assert f"xfc-cli {xfc_cli.__version__}" in text and "xfc.core" in text
+    assert str(root) in text
+
+
+def test_status_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xfc_cli import term
+
+    class Tty(io.StringIO):
+        encoding = "utf-8"
+
+        def isatty(self) -> bool:
+            return True
+
+    buf = Tty()
+    monkeypatch.setattr(sys, "stderr", buf)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    term.setup("auto")
+    with term.Status() as status:
+        status.start("photo.png", "starting")
+        status.update(0.5, "step 1/2 · conv.pillow")
+    text = buf.getvalue()
+    assert "photo.png" in text and " 50%" in text and "conv.pillow" in text
+    assert "━" * 12 in text
+    assert text.endswith("\r\033[2K")  # the line is gone afterwards
+    term.setup("never")
+    buf.truncate(0)
+    with term.Status() as status:
+        status.start("x" * 300, "detail")
+        status.update(0.25)
+    line = buf.getvalue().split("\r")[1]
+    assert "\033" not in line and len(line) < 300 and "…" in line

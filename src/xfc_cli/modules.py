@@ -7,7 +7,9 @@ The update policy of the CLI (xfc-manager DESIGN.md, M10):
   ``check --exit-code`` (installers, scripts) exits 0 when up to date, 10 when updates exist
   and 1 when a registry can't be reached (offline, also with cached data).
 - Every ``check_interval_hours`` (manager setting, default 24, 0 = never) other commands check in
-  the background and print one line when updates exist. Nothing is ever installed on its own.
+  the background. When updates exist, an interactive command asks once per new version whether to
+  install them now (CLI setting ``ask_to_update``, default true); otherwise, and when the answer
+  is no, it prints one line. Nothing is ever installed without a yes.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from typing import Any
 
 from xfc_core.errors import XfcError
 from xfc_core.root import Root, atomic_write
+
+from . import term
 
 PROG = "xfc-cli"
 EXIT_UPDATES = 10  # "modules check --exit-code": updates exist
@@ -123,11 +127,7 @@ def _manager(root: Root):  # type: ignore[no-untyped-def]
 
 
 def _table(rows: list[tuple[str, ...]]) -> None:
-    if len(rows) <= 1:
-        return
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    for r in rows:
-        print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
+    term.table(rows)
 
 
 def _confirm(args: argparse.Namespace, question: str) -> bool:
@@ -135,38 +135,91 @@ def _confirm(args: argparse.Namespace, question: str) -> bool:
         return True
     if not sys.stdin.isatty():
         raise XfcError("not asking without a terminal: add --yes")
-    answer = input(f"{question} [Y/n] ").strip().lower()
-    return answer in ("", "y", "yes")
+    return term.confirm(question, default=True)
 
 
-def _progress(mid: str, stage: str, fraction: float | None) -> None:
-    if not sys.stderr.isatty():
-        return
-    pct = f" {fraction * 100:3.0f}%" if fraction is not None else ""
-    sys.stderr.write(f"\r  {mid}: {stage}{pct}".ljust(60))
-    sys.stderr.flush()
-    if fraction is None and stage == "probe":
-        sys.stderr.write("\n")
+def _busy(text: str) -> term.Status:
+    """A spinner on stderr while the registries are asked (stop it before printing)."""
+    status = term.Status()
+    status.start(text + term.err.ellipsis)
+    return status
+
+
+STAGES = {
+    "download": "downloading",
+    "verify": "verifying",
+    "extract": "unpacking",
+    "venv": "installing packages",
+    "probe": "checking",
+}
+
+
+class StageProgress:
+    """The manager's ``(module, stage, fraction)`` reports as a progress line per module."""
+
+    def __init__(self, total: int) -> None:
+        self.status = term.Status()
+        self.total = total
+        self.count = 0
+        self.current: str | None = None
+
+    def __call__(self, mid: str, stage: str, fraction: float | None) -> None:
+        if mid != self.current:
+            self.current = mid
+            self.count += 1
+            label = f"[{self.count}/{self.total}] {mid}" if self.total > 1 else mid
+            self.status.start(label)
+        what = STAGES.get(stage, stage)
+        if stage == "download" and fraction is not None:
+            self.status.update(fraction, what)
+        else:  # a new stage: the bar only means something while downloading
+            self.status.fraction = None
+            self.status.update(None, what)
+
+    def stop(self) -> None:
+        self.status.stop()
 
 
 def _print_plan(plan) -> None:  # type: ignore[no-untyped-def]
-    from xfc_manager.manager import describe_plan
+    """``  id: old → new (reason)``: the format installers show to their users as it is."""
+    p = term.out
+    rows = [
+        (c.id, str(c.current) if c.current else None, str(c.version), c.reason)
+        for c in plan.changes
+    ]
+    rows += [(rc.id, rc.current, rc.version, "runtime") for rc in plan.runtime]
+    for mid, cur, new, why in rows:
+        was = f"{cur} {p.arrow} " if cur else ""
+        print(f"  {p(mid, 'bold')}: {was}{p(new, 'green')} {p(f'({why})', 'dim')}")
+    for mid, why in plan.held_back.items():
+        print(f"  {p(mid, 'bold')}: {p(f'held back ({why})', 'yellow')}")
 
-    for line in describe_plan(plan):
-        print(f"  {line}")
+
+def _apply(root: Root, m, plan) -> int:  # type: ignore[no-untyped-def]
+    """Stages and activates ``plan`` with a progress line; prints the outcome."""
+    progress = StageProgress(len(plan.changes) + len(plan.runtime))
+    try:
+        staged = m.stage(plan, progress)
+    finally:
+        progress.stop()
+    done = [r.split("@")[0] for r in staged.staged]
+    with _busy("activating"):
+        activated = m.activate(done, live_ok=True)
+    _remember_check(root, [])
+    return _report(staged, activated)
 
 
 def _report(staged, activated) -> int:  # type: ignore[no-untyped-def]
-    if sys.stderr.isatty():
-        sys.stderr.write("\r".ljust(61) + "\r")
+    p = term.out
     for ref in activated.activated:
-        print(f"installed {ref}")
+        mark = p(p.ok, "green", "bold") + " " if p.enabled else ""
+        print(f"{mark}installed {p(ref, 'bold')}")
     for mid, why in activated.deferred.items():
-        print(f"staged {mid}: it becomes active at the next start ({why})")
+        print(f"staged {p(mid, 'bold')}: it becomes active at the next start ({why})")
     for w in staged.warnings:
-        print(f"{PROG}: warning: {w}", file=sys.stderr)
+        term.warning(w)
     for mid, err in staged.failed.items():
-        print(f"{PROG}: {mid}: {err}", file=sys.stderr)
+        term.error(err, prefix=mid)
     return 1 if staged.failed else 0
 
 
@@ -179,48 +232,53 @@ def cmd_modules(root: Root, args: argparse.Namespace) -> int:
         case "search":
             rows = [("MODULE", "LATEST", "KIND", "DESCRIPTION")]
             state = m.state()
-            for e in m.search(args.text):
+            with _busy("searching the registries"):
+                found = m.search(args.text)
+            for e in found:
                 latest = str(e.releases[0].version) if e.releases else "-"
                 mark = " (installed)" if e.id in state.active() else ""
                 rows.append((e.id, latest, e.kind, e.description + mark))
             _table(rows)
+            if not found:
+                print(f"no module matches {args.text!r}" if args.text else "no modules found")
             _warn_catalog(m)
         case "info":
             return _info(m, args.module)
         case "check":
-            plan = m.plan_update(args.modules or None)
+            with _busy("checking for updates"):
+                plan = m.plan_update(args.modules or None)
             if not plan:
-                print("everything is up to date")
+                print(term.out("everything is up to date", "green"))
             _print_plan(plan)
-            _remember_check(root, [c.id for c in plan.changes] + [r.id for r in plan.runtime])
+            if plan and not args.exit_code:
+                print(term.out(f"install with: {PROG} modules update", "dim"))
+            _remember_check(root, _plan_updates(plan))
             stale = _warn_catalog(m)
             if args.exit_code:
                 # for installers and scripts: cached data could hide updates, so it counts as failed
                 return 1 if stale else EXIT_UPDATES if plan else 0
         case "install" | "update":
-            if action == "install":
-                plan = m.plan_install(args.specs)
-            else:
-                plan = m.plan_update(args.modules or None)
+            with _busy("resolving" if action == "install" else "checking for updates"):
+                if action == "install":
+                    plan = m.plan_install(args.specs)
+                else:
+                    plan = m.plan_update(args.modules or None)
             if not plan:
                 print("nothing to do" if action == "install" else "everything is up to date")
                 _print_plan(plan)
                 return 0
-            print("These changes will be made:")
+            print(term.out("These changes will be made:", "bold"))
             _print_plan(plan)
             if not _confirm(args, "Continue?"):
                 return 1
-            staged = m.stage(plan, _progress)
-            done = [r.split("@")[0] for r in staged.staged]
-            activated = m.activate(done, live_ok=True)
-            _remember_check(root, [])
-            return _report(staged, activated)
+            return _apply(root, m, plan)
         case "uninstall":
             if not _confirm(args, f"Remove {', '.join(args.modules)}?"):
                 return 1
             removed = m.uninstall(args.modules, purge=args.purge, force=args.force)
             print(f"removed {', '.join(removed)}")
-            m.gc(prune_uv_cache=False)
+            with _busy("cleaning up"):
+                m.gc(prune_uv_cache=False)
         case "activate":
             result = m.activate(live_ok=True)
             for ref in result.activated:
@@ -241,17 +299,19 @@ def cmd_modules(root: Root, args: argparse.Namespace) -> int:
             restored = m.unlink(args.module)
             print(f"{args.module}: back to {restored}" if restored else f"removed {args.module}")
         case "verify":
-            problems = m.verify()
+            with _busy("verifying"):
+                problems = m.verify()
             for p in problems:
-                print(p)
+                print(term.out(p, "red"))
             if not problems:
-                print("all installed modules are complete")
+                print(term.out("all installed modules are complete", "green"))
             return 1 if problems else 0
         case "repair":
             for line in m.repair() or ["nothing to repair"]:
                 print(line)
         case "gc":
-            removed = m.gc(prune_uv_cache=not args.keep_uv_cache)
+            with _busy("cleaning up"):
+                removed = m.gc(prune_uv_cache=not args.keep_uv_cache)
             print(f"removed {len(removed)} unused items")
         case "source":
             return _source(root, m, args)
@@ -285,13 +345,14 @@ def _list(root: Root) -> int:
         rows.append((mod.id, mod.version, mod.manifest.kind, mod.record.source, ", ".join(notes)))
     _table(rows)
     for module_id, problem in modules.problems.items():
-        print(f"broken: {module_id}: {problem}", file=sys.stderr)
+        term.error(problem, prefix=f"broken module {module_id}")
     return 0
 
 
 def _info(m, module_id: str) -> int:  # type: ignore[no-untyped-def]
-    info = m.info(module_id)
-    print(module_id)
+    with _busy("looking up " + module_id):
+        info = m.info(module_id)
+    print(term.out(module_id, "bold"))
     if info.entry is not None:
         e = info.entry
         print(f"  kind:        {e.kind}")
@@ -332,9 +393,9 @@ def _warn_catalog(m) -> bool:  # type: ignore[no-untyped-def]
     """Prints the catalog's warnings; True when some source was served from the offline cache."""
     cat = m.catalog()
     for w in cat.warnings:
-        print(f"{PROG}: warning: {w}", file=sys.stderr)
+        term.warning(w)
     if cat.stale:
-        print(f"{PROG}: offline: using cached data for {', '.join(cat.stale)}", file=sys.stderr)
+        term.note(term.err(f"offline: using cached data for {', '.join(cat.stale)}", "yellow"))
     return bool(cat.stale)
 
 
@@ -390,56 +451,148 @@ def _check_file(root: Root) -> Path:
     return root.path / "cache" / "xfc.manager" / "update-check.json"
 
 
-def _remember_check(root: Root, ids: list[str]) -> None:
+Found = list[tuple[str, str | None, str]]  # (module id, current version, new version)
+
+
+def _plan_updates(plan) -> Found:  # type: ignore[no-untyped-def]
+    found: Found = [
+        (c.id, str(c.current) if c.current else None, str(c.version)) for c in plan.changes
+    ]
+    found += [(r.id, r.current, r.version) for r in plan.runtime]
+    return found
+
+
+def _read_check(root: Root) -> dict[str, Any]:
     try:
-        atomic_write(_check_file(root), json.dumps({"checked_at": time.time(), "updates": ids}))
+        data = json.loads(_check_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _remember_check(root: Root, found: Found, asked: list[str] | None = None) -> None:
+    """Records a check: ``updates`` (ids), their ``versions`` and the ``asked`` updates
+    ("id@version" the user already answered; kept while they are still the available ones)."""
+    old = _read_check(root)
+    refs = {f"{mid}@{new}" for mid, _, new in found}
+    keep = [a for a in (asked if asked is not None else old.get("asked", [])) if a in refs]
+    data = {
+        "checked_at": time.time() if asked is None else old.get("checked_at", time.time()),
+        "updates": [mid for mid, _, _ in found],
+        "versions": {mid: [cur, new] for mid, cur, new in found},
+        "asked": keep,
+    }
+    try:
+        atomic_write(_check_file(root), json.dumps(data))
     except OSError:
         pass
 
 
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stderr.isatty()
+
+
 class UpdateNotice:
-    """Starts a background check when the last one is older than the configured interval,
-    and prints one line at the end of the command if the last known check found updates."""
+    """Starts a background check when the last one is older than the configured interval. At the
+    end of the command, when the last known check found updates, it asks whether to install them
+    (once per new version, on a terminal) or prints one line."""
 
     def __init__(self, root: Root) -> None:
         self.root = root
         self.thread: threading.Thread | None = None
-        self.updates: list[str] = []
-        try:
-            data = json.loads(_check_file(root).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        self.updates = list(data.get("updates", []))
+        data = _read_check(root)
+        versions = data.get("versions") or {}
+        self.found: Found = []
+        for mid in data.get("updates", []):
+            cur, new = (versions.get(mid) or [None, "?"])[:2]
+            self.found.append((mid, cur, new))
         try:
             m = _manager(root)
             hours = int(m.config.get("check_interval_hours", 24))
         except XfcError:
             return
         if hours <= 0:
-            self.updates = []
+            self.found = []
             return
         if time.time() - float(data.get("checked_at", 0)) < hours * 3600:
             return
         self.thread = threading.Thread(target=self._check, args=(m,), daemon=True)
         self.thread.start()
 
+    @property
+    def updates(self) -> list[str]:
+        return [mid for mid, _, _ in self.found]
+
     def _check(self, m) -> None:  # type: ignore[no-untyped-def]
         try:
-            ids = [u.id for u in m.check_updates()]
+            found = [
+                (u.id, str(u.current) if u.current else None, str(u.target))
+                for u in m.check_updates()
+            ]
         except Exception:  # noqa: BLE001 - a background check never disturbs the command
             return
-        self.updates = ids
-        _remember_check(self.root, ids)
+        self.found = found
+        _remember_check(self.root, found)
 
-    def finish(self) -> None:
+    def finish(self, ask: bool = False) -> None:
         if self.thread is not None:
             self.thread.join(timeout=2.0)
-        if self.updates:
-            n = len(self.updates)
-            print(
-                f"{PROG}: {n} update{'s' if n > 1 else ''} available: xfc modules update",
-                file=sys.stderr,
+        found = self.found
+        if not found:
+            return
+        refs = [f"{mid}@{new}" for mid, _, new in found]
+        asked = _read_check(self.root).get("asked", [])
+        if ask and _interactive() and set(refs) - set(asked):
+            _remember_check(self.root, found, asked=refs)
+            self._ask(found)
+            return
+        n = len(found)
+        term.note(
+            term.err(f"{n} update{'s' if n > 1 else ''} available", "cyan")
+            + f": {PROG} modules update"
+        )
+
+    def _ask(self, found: Found) -> None:
+        p = term.err
+        n = len(found)
+        print(file=sys.stderr)
+        term.note(p(f"{n} update{'s' if n > 1 else ''} available:", "cyan", "bold"))
+        for mid, cur, new in found:
+            was = f"{cur} {p.arrow} " if cur else ""
+            print(f"  {p(mid, 'bold')}  {was}{p(new, 'green')}", file=sys.stderr)
+        try:
+            yes = term.confirm("Install now?", default=False)
+        except KeyboardInterrupt:
+            print(file=sys.stderr)
+            yes = False
+        if not yes:
+            term.note(
+                p(
+                    f"later: {PROG} modules update {p.dot} don't ask again: "
+                    f"{PROG} config set entry.cli ask_to_update false",
+                    "dim",
+                )
             )
+            return
+        try:
+            update_now(self.root)
+        except XfcError as e:
+            term.error(str(e))
+        except KeyboardInterrupt:
+            print(file=sys.stderr)
+            term.note(p(f"update interrupted; run it again with: {PROG} modules update", "yellow"))
+
+
+def update_now(root: Root) -> int:
+    """``modules update`` without the question (the user just said yes)."""
+    m = _manager(root)
+    with _busy("checking for updates"):
+        plan = m.plan_update(None)
+    if not plan:
+        print("everything is up to date")
+        return 0
+    _print_plan(plan)
+    return _apply(root, m, plan)
 
 
 def registry_formats(catalog: Any, text: str | None) -> set[str]:

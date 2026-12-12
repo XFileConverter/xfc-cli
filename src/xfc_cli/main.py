@@ -7,30 +7,67 @@ Entry point, declared in pyproject.toml under [tool.xfc.entrypoint]. It runs ins
 from __future__ import annotations
 
 import argparse
+import difflib
 import shutil
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+import xfc_core
 from xfc_core import config as xconfig
 from xfc_core.engine import ConversionReport, Engine, ProgressEvent
 from xfc_core.errors import DetectionError, NoRouteError, UnknownFormatError, XfcError
+from xfc_core.formats import Catalog
 from xfc_core.root import Root
 from xfc_core.secrets import is_reference
 
+from . import __version__, term
 from . import modules as mod_cmds
 
 PROG = "xfc-cli"
+MODULE_ID = "entry.cli"
+DEFAULTS: dict[str, Any] = {"color": "auto", "ask_to_update": True}
+
+EXAMPLES = f"""\
+examples:
+  {PROG} convert photo.png -t webp          photo.png → photo.webp (next to it)
+  {PROG} convert *.png -t jpg -o out/       several files into a folder
+  {PROG} convert scan.tiff -t jpg -O quality=80
+  {PROG} routes png webp                    how it is done, and its -O options
+  {PROG} formats                            what the installed modules know
+  {PROG} modules search image               modules to install
+  {PROG} modules update                     install updates
+
+Run '{PROG} COMMAND -h' for the options of one command.
+"""
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=PROG, description="Convert files between formats.")
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Convert files between formats.",
+        epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "-V", "--version", action="store_true", help="show the versions and the folder"
+    )
+    parser.add_argument(
+        "--color",
+        choices=term.MODES,
+        help="colours: auto (on a terminal, the default), always or never",
+    )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     p = sub.add_parser(
-        "convert", help="convert files", description="Convert files to another format."
+        "convert",
+        help="convert files",
+        description="Convert files to another format.",
+        epilog=f"example: {PROG} convert photo.png scan.tiff -t webp -o converted/",
     )
     p.add_argument("inputs", nargs="+", metavar="INPUT", help="input files ('-' = stdin)")
     p.add_argument(
@@ -51,7 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="KEY=VALUE",
-        help="conversion option, repeatable (see 'xfc routes'); MODULE.KEY targets one module",
+        help="conversion option, repeatable (see 'xfc-cli routes'); MODULE.KEY targets one module",
     )
     p.add_argument("--overwrite", action="store_true", help="replace existing output files")
     p.add_argument("--via", action="append", default=[], metavar="MODULE", help="use this module")
@@ -92,71 +129,101 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def settings(root: Root) -> dict[str, Any]:
+    """The CLI's own settings (``config set entry.cli …``), read leniently: a bad file or value
+    falls back to the default instead of stopping every command."""
+    values = dict(DEFAULTS)
+    try:
+        stored, _ = xconfig.read_stored(root, MODULE_ID)
+    except XfcError:
+        return values
+    if stored.get("color") in term.MODES:
+        values["color"] = stored["color"]
+    if isinstance(stored.get("ask_to_update"), bool):
+        values["ask_to_update"] = stored["ask_to_update"]
+    return values
+
+
 def run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    term.setup(args.color or "auto")
+    if args.version:
+        return cmd_version()
     if args.command is None:
         parser.print_help()
         return 0
     notice = None
+    ask = False
+    engine: Engine | None = None
+    root: Root | None = None
     try:
         root = Root.from_env()
+        conf = settings(root)
+        if args.color is None and conf["color"] != "auto":
+            term.setup(conf["color"])
         if args.command == "modules":
             return mod_cmds.cmd_modules(root, args)
         if not getattr(args, "quiet", False) and sys.stderr.isatty():
             notice = mod_cmds.UpdateNotice(root)
+            ask = conf["ask_to_update"]
         if args.command == "config":
             return cmd_config(root, args)
         with Engine(root) as engine:
             return COMMANDS[args.command](engine, args)
     except (NoRouteError, UnknownFormatError) as e:  # from 'routes'
-        print(f"{PROG}: error: {e}", file=sys.stderr)
+        term.error(str(e))
         if isinstance(e, NoRouteError):
-            hint = mod_cmds.install_hint(root, e.source, e.target)
+            hint = mod_cmds.install_hint(root, e.source, e.target) if root else None
         else:
-            hint = mod_cmds.install_hint(
-                root, getattr(args, "source", None), getattr(args, "target", None)
-            )
+            source, target = getattr(args, "source", None), getattr(args, "target", None)
+            hint = mod_cmds.install_hint(root, source, target) if root else None
+            if not hint and engine is not None:
+                hint = suggest(engine.catalog, source, target)
         if hint:
-            print(f"{PROG}: {hint}", file=sys.stderr)
+            term.hint(hint)
         return 1
     except XfcError as e:
-        print(f"{PROG}: error: {e}", file=sys.stderr)
+        term.error(str(e))
         return 1
     except KeyboardInterrupt:
-        print(f"{PROG}: interrupted", file=sys.stderr)
+        ask = False
+        print(file=sys.stderr)
+        term.note(term.err("interrupted", "yellow"))
         return 130
     finally:
         if notice is not None:
-            notice.finish()
+            notice.finish(ask=ask)
+
+
+def cmd_version() -> int:
+    print(f"{PROG} {__version__}")
+    print(f"xfc.core {xfc_core.__version__}")
+    try:
+        root = Root.from_env()
+    except XfcError:
+        return 0
+    print(f"folder   {root.path}")
+    return 0
+
+
+def suggest(catalog: Catalog, *texts: str | None) -> str | None:
+    """'did you mean …' for a format name nothing knows."""
+    known: set[str] = set(catalog.aliases)
+    for f in catalog:
+        if not f.internal:
+            known.add(f.id)
+            known.update(f.extensions)
+    for text in texts:
+        if not text or text in catalog or catalog.by_extension(text):
+            continue
+        close = difflib.get_close_matches(text.lower().lstrip("."), sorted(known), n=3, cutoff=0.6)
+        if close:
+            return f"{text!r}: did you mean {' or '.join(close)}? ('{PROG} formats' lists them)"
+    return None
 
 
 # ---- convert --------------------------------------------------------------------------------
-
-
-class ProgressLine:
-    """One updating status line on stderr (only on a terminal)."""
-
-    def __init__(self, enabled: bool) -> None:
-        self.enabled = enabled and sys.stderr.isatty()
-        self.width = 0
-
-    def __call__(self, e: ProgressEvent) -> None:
-        if not self.enabled:
-            return
-        pct = f"{e.overall * 100:5.1f}%" if e.overall is not None else "  ...."
-        text = f"{pct} step {e.step + 1}/{e.steps} [{e.module}] {e.message or ''}".rstrip()
-        width = shutil.get_terminal_size().columns - 1
-        text = text[:width]
-        sys.stderr.write("\r" + text.ljust(self.width))
-        sys.stderr.flush()
-        self.width = len(text)
-
-    def clear(self) -> None:
-        if self.enabled and self.width:
-            sys.stderr.write("\r" + " " * self.width + "\r")
-            sys.stderr.flush()
-            self.width = 0
 
 
 def _parse_options(items: list[str]) -> dict[str, str]:
@@ -169,107 +236,160 @@ def _parse_options(items: list[str]) -> dict[str, str]:
     return out
 
 
+def _progress_detail(e: ProgressEvent) -> str:
+    dot = term.err.dot
+    parts = [f"step {e.step + 1}/{e.steps}"] if e.steps > 1 else []
+    parts.append(e.module)
+    if e.message:
+        parts.append(e.message)
+    return f" {dot} ".join(parts)
+
+
 def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
     options = _parse_options(args.opt)
     to_stdout = args.output == "-"
-    if len(args.inputs) > 1:
+    total = len(args.inputs)
+    if total > 1:
         if to_stdout:
             raise XfcError("several inputs can't all go to stdout")
         if args.output and not Path(args.output).is_dir():
             raise XfcError("with several inputs, --output must be an existing directory")
-    progress = ProgressLine(not args.quiet)
+    status = term.Status(not args.quiet)
     cancel = threading.Event()
-    failures = 0
-    with tempfile.TemporaryDirectory(prefix="xfc-cli-") as tmp_name:
-        tmp = Path(tmp_name)
-        for n, name in enumerate(args.inputs):
-            src = Path(name)
-            if name == "-":
-                src = tmp / f"stdin-{n}"
-                with src.open("wb") as f:
-                    shutil.copyfileobj(sys.stdin.buffer, f)
-            if to_stdout:
-                dest: Path | None = tmp / f"out-{n}"
-                dest.mkdir()
-            elif args.output:
-                dest = Path(args.output)
-            elif name == "-":
-                raise XfcError("input from stdin needs --output (a file, or '-' for stdout)")
-            else:
-                dest = None
-            try:
-                report = engine.convert(
-                    src,
-                    args.to,
-                    dest,
-                    source=args.source,
-                    options=options,
-                    overwrite=args.overwrite,
-                    exclude=args.without,
-                    via=args.via,
-                    on_progress=progress,
-                    cancel=cancel,
-                )
-            except XfcError as e:
-                progress.clear()
-                print(f"{PROG}: {name}: {e}", file=sys.stderr)
-                hint = None
-                if isinstance(e, NoRouteError):
-                    hint = mod_cmds.install_hint(engine.root, e.source, e.target)
-                elif isinstance(e, (DetectionError, UnknownFormatError)):
-                    hint = mod_cmds.install_hint(engine.root, args.source or name, args.to)
-                if hint:
-                    print(f"{PROG}: {hint}", file=sys.stderr)
-                failures += 1
-                continue
-            except KeyboardInterrupt:
-                cancel.set()
-                progress.clear()
-                raise
-            progress.clear()
-            if to_stdout:
-                for out in report.outputs:
-                    with out.open("rb") as f:
-                        shutil.copyfileobj(f, sys.stdout.buffer)
-                sys.stdout.buffer.flush()
-            elif not args.quiet:
-                _print_report(name, report)
-            if not args.quiet:
-                for w in report.warnings:
-                    print(f"{PROG}: {name}: warning: {w}", file=sys.stderr)
+    done = failures = 0
+    started = time.monotonic()
+
+    def on_progress(e: ProgressEvent) -> None:
+        status.update(e.overall, _progress_detail(e))
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="xfc-cli-") as tmp_name:
+            tmp = Path(tmp_name)
+            for n, name in enumerate(args.inputs):
+                src = Path(name)
+                if name == "-":
+                    src = tmp / f"stdin-{n}"
+                    with src.open("wb") as f:
+                        shutil.copyfileobj(sys.stdin.buffer, f)
+                if to_stdout:
+                    dest: Path | None = tmp / f"out-{n}"
+                    dest.mkdir()
+                elif args.output:
+                    dest = Path(args.output)
+                elif name == "-":
+                    raise XfcError("input from stdin needs --output (a file, or '-' for stdout)")
+                else:
+                    dest = None
+                label = f"[{n + 1}/{total}] {name}" if total > 1 else name
+                status.start(label, f"starting{term.err.ellipsis}")
+                try:
+                    report = engine.convert(
+                        src,
+                        args.to,
+                        dest,
+                        source=args.source,
+                        options=options,
+                        overwrite=args.overwrite,
+                        exclude=args.without,
+                        via=args.via,
+                        on_progress=on_progress,
+                        cancel=cancel,
+                    )
+                except XfcError as e:
+                    status.stop()
+                    _convert_failed(engine, args, name, e)
+                    failures += 1
+                    continue
+                except KeyboardInterrupt:
+                    cancel.set()
+                    raise
+                status.stop()
+                done += 1
+                if to_stdout:
+                    for out in report.outputs:
+                        with out.open("rb") as f:
+                            shutil.copyfileobj(f, sys.stdout.buffer)
+                    sys.stdout.buffer.flush()
+                elif not args.quiet:
+                    _print_report(name, src, report)
+                if not args.quiet:
+                    for w in report.warnings:
+                        term.warning(w, prefix=name)
+    finally:
+        status.stop()
+    if total > 1 and not args.quiet:
+        e = term.err
+        parts = [e(f"{done} converted", "green" if done else "dim")]
+        if failures:
+            parts.append(e(f"{failures} failed", "red", "bold"))
+        term.note(f"{', '.join(parts)} in {term.duration(time.monotonic() - started)}")
     return 1 if failures else 0
 
 
-def _print_report(name: str, report: ConversionReport) -> None:
-    outs = ", ".join(str(p) for p in report.outputs)
-    print(f"{name} → {outs}  ({report.detection.format} → {report.target}, {report.seconds:.2f}s)")
+def _convert_failed(engine: Engine, args: argparse.Namespace, name: str, e: XfcError) -> None:
+    term.error(str(e), prefix=name)
+    hint = None
+    if isinstance(e, NoRouteError):
+        hint = mod_cmds.install_hint(engine.root, e.source, e.target)
+    elif isinstance(e, (DetectionError, UnknownFormatError)):
+        hint = mod_cmds.install_hint(engine.root, args.source or name, args.to)
+        if not hint and isinstance(e, UnknownFormatError):
+            hint = suggest(engine.catalog, args.to, args.source)
+    if hint:
+        term.hint(hint)
+
+
+def _size_of(paths: Sequence[Path]) -> int | None:
+    try:
+        return sum(p.stat().st_size for p in paths)
+    except OSError:
+        return None
+
+
+def _shown(path: Path) -> str:
+    """A path as the user would type it: relative when it is below the working directory."""
+    try:
+        return str(path.relative_to(Path.cwd()))
+    except ValueError:
+        return str(path)
+
+
+def _print_report(name: str, src: Path, report: ConversionReport) -> None:
+    p = term.out
+    outs = ", ".join(_shown(x) for x in report.outputs)
+    facts = [f"{report.detection.format} {p.arrow} {report.target}"]
+    before, after = _size_of([src]), _size_of(report.outputs)
+    if before is not None and after is not None:
+        facts.append(f"{term.size(before)} {p.arrow} {term.size(after)}")
+    facts.append(f"{report.seconds:.2f}s")
+    mark = p(p.ok, "green", "bold") + " " if p.enabled else ""
+    print(f"{mark}{name} {p.arrow} {p(outs, 'bold')}  {p('(' + ', '.join(facts) + ')', 'dim')}")
 
 
 # ---- inspection -----------------------------------------------------------------------------
 
 
 def cmd_detect(engine: Engine, args: argparse.Namespace) -> int:
+    p = term.out
     failures = 0
     for name in args.files:
         try:
             d = engine.detect(Path(name))
         except XfcError as e:
-            print(f"{name}: {e}", file=sys.stderr)
+            term.error(str(e), prefix=name)
+            hint = mod_cmds.install_hint(engine.root, name, None)
+            if hint:
+                term.hint(hint)
             failures += 1
             continue
         label = engine.catalog.get(d.format).label
         others = [c for c in d.candidates if c != d.format]
-        extra = f"  (also possible: {', '.join(others)})" if others else ""
-        print(f"{name}: {d.format}{f' – {label}' if label else ''} [by {d.method}]{extra}")
+        extra = p(f"  (also possible: {', '.join(others)})", "dim") if others else ""
+        print(
+            f"{name}: {p(d.format, 'bold', 'cyan')}{f' – {label}' if label else ''} "
+            f"{p(f'[by {d.method}]', 'dim')}{extra}"
+        )
     return 1 if failures else 0
-
-
-def _table(rows: list[tuple[str, ...]]) -> None:
-    if not rows:
-        return
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    for r in rows:
-        print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
 
 
 def cmd_formats(engine: Engine, args: argparse.Namespace) -> int:
@@ -280,22 +400,24 @@ def cmd_formats(engine: Engine, args: argparse.Namespace) -> int:
             continue
         targets = "" if f.internal else str(len(graph.reachable(f.id)))
         rows.append((f.id, " ".join(f.extensions), f.label, targets))
-    _table(rows)
+    term.table(rows)
     if args.check:
         for w in engine.catalog.warnings:
-            print(f"warning: {w}")
+            print(f"{term.out('warning:', 'yellow', 'bold')} {w}")
         if not engine.catalog.warnings:
-            print("no conflicts")
+            print(term.out("no conflicts", "green"))
     return 0
 
 
 def cmd_routes(engine: Engine, args: argparse.Namespace) -> int:
+    p = term.out
     source = engine.catalog.find(args.source).id
     target = engine.catalog.find(args.target).id
     route = engine.plan(source, target)
-    print(f"route: {route}  (cost {route.cost:g})")
+    print(f"route: {p(str(route), 'bold')}  {p(f'(cost {route.cost:g})', 'dim')}")
     for i, step in enumerate(route.steps, 1):
-        print(f"  {i}. {step.source} → {step.target}  [{step.module} {step.version}]")
+        module = p(f"[{step.module} {step.version}]", "cyan")
+        print(f"  {i}. {step.source} {p.arrow} {step.target}  {module}")
         for f in step.options.describe():
             bits = [f["type"], f"default {f['default']!r}"]
             if "min" in f or "max" in f:
@@ -303,7 +425,8 @@ def cmd_routes(engine: Engine, args: argparse.Namespace) -> int:
             if "choices" in f:
                 bits.append("|".join(f["choices"]))
             help_text = f.get("label", "") + (f" – {f['help']}" if f.get("help") else "")
-            print(f"       -O {f['name']}=…  ({', '.join(bits)})  {help_text}")
+            opt = p(f"-O {f['name']}=…", "bold")
+            print(f"       {opt}  {p('(' + ', '.join(bits) + ')', 'dim')}  {help_text}")
     return 0
 
 
@@ -311,6 +434,7 @@ def cmd_config(root: Root, args: argparse.Namespace) -> int:
     from xfc_core.modules import ModuleSet
     from xfc_core.state import Snapshot
 
+    p = term.out
     modules = ModuleSet.load(Snapshot.from_env(root))
     if args.action == "list":
         targets = [modules.get(args.module)] if args.module else sorted(modules, key=lambda m: m.id)
@@ -325,8 +449,8 @@ def cmd_config(root: Root, args: argparse.Namespace) -> int:
             schema = m.manifest.config.fields
             shown = schema.redact(values)
             for key, f in schema.fields.items():
-                mark = "" if values[key] == f.default else "  (changed)"
-                print(f"{m.id} {key} = {shown[key]!r}{mark}  – {f.label}")
+                mark = p("  (changed)", "yellow") if values[key] != f.default else ""
+                print(f"{m.id} {p(key, 'bold')} = {shown[key]!r}{mark}  {p('– ' + f.label, 'dim')}")
         return 0
     m = modules.get(args.module)
     if m.manifest.config is None:
@@ -341,13 +465,12 @@ def cmd_config(root: Root, args: argparse.Namespace) -> int:
         value = xconfig.set_value(root, m.manifest, args.key, args.value)
         field = schema.fields[args.key]
         if field.secret and value and not is_reference(value):
-            print(
-                f"{PROG}: warning: {args.key} is stored in plain text in "
+            term.warning(
+                f"{args.key} is stored in plain text in "
                 f"{root.config_file(m.id)}; store a reference instead, e.g.\n"
                 f"  {PROG} modules secret set NAME   (then)   "
                 f"{PROG} config set {m.id} {args.key} secret:NAME\n"
-                "  or env:VARIABLE / file:PATH",
-                file=sys.stderr,
+                "  or env:VARIABLE / file:PATH"
             )
     elif args.action == "reset":
         xconfig.reset_value(root, m.manifest, args.key)
