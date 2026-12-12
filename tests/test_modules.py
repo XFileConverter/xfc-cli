@@ -74,6 +74,8 @@ class Registry:
                 body = files.get(self.path)
                 self.send_response(200 if body is not None else 404)
                 self.send_header("Content-Length", str(len(body or b"")))
+                if body is not None:  # lets the manager cache it (offline fallback)
+                    self.send_header("ETag", f'"{hashlib.sha256(body).hexdigest()}"')
                 self.end_headers()
                 self.wfile.write(body or b"")
 
@@ -238,8 +240,12 @@ def test_install_list_update_uninstall(
 
     assert run(["modules", "check"]) == 0
     assert "up to date" in out(capsys)
+    assert run(["modules", "check", "--exit-code"]) == 0
+    assert "up to date" in out(capsys)
     registry.publish("conv.rev", "1.1.0")
     assert run(["modules", "check"]) == 0
+    assert "conv.rev: 1.0.0 → 1.1.0 (update)" in out(capsys)
+    assert run(["modules", "check", "--exit-code"]) == mod_cmds.EXIT_UPDATES
     assert "conv.rev: 1.0.0 → 1.1.0 (update)" in out(capsys)
     assert run(["modules", "update", "-y"]) == 0
     assert "installed conv.rev@1.1.0" in out(capsys)
@@ -325,3 +331,16 @@ def test_update_notice(root: Path, registry: Registry, capsys) -> None:  # type:
     off = mod_cmds.UpdateNotice(mod_cmds.Root(root))
     off.finish()
     assert out(capsys) == ""
+
+
+def test_check_exit_code_offline(root: Path, registry: Registry, capsys) -> None:  # type: ignore[no-untyped-def]
+    registry.publish("conv.rev", "1.0.0")
+    assert run(["modules", "install", "conv.rev", "-y"]) == 0
+    assert run(["modules", "check", "--exit-code"]) == 0
+    capsys.readouterr()
+    registry.httpd.shutdown()
+    registry.httpd.server_close()
+    # the cached index still answers, but it may be old: not a reliable "up to date"
+    assert run(["modules", "check"]) == 0
+    assert "offline" in out(capsys)
+    assert run(["modules", "check", "--exit-code"]) == 1

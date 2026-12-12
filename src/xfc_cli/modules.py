@@ -4,6 +4,8 @@ The update policy of the CLI (xfc-manager DESIGN.md, M10):
 - ``xfc modules check`` lists updates; ``xfc modules update [ID…]`` stages them, activates
   converters, formats and libraries at once, and core, manager and the CLI itself only when no
   other XFileConverter instance runs (otherwise at the next start).
+  ``check --exit-code`` (installers, scripts) exits 0 when up to date, 10 when updates exist
+  and 1 when a registry can't be reached (offline, also with cached data).
 - Every ``check_interval_hours`` (manager setting, default 24, 0 = never) other commands check in
   the background and print one line when updates exist. Nothing is ever installed on its own.
 """
@@ -23,6 +25,7 @@ from xfc_core.errors import XfcError
 from xfc_core.root import Root, atomic_write
 
 PROG = "xfc-cli"
+EXIT_UPDATES = 10  # "modules check --exit-code": updates exist
 
 
 def add_parser(sub: Any) -> None:
@@ -40,6 +43,11 @@ def add_parser(sub: Any) -> None:
     a.add_argument("module")
     a = ms.add_parser("check", help="list available updates")
     a.add_argument("modules", nargs="*", metavar="MODULE")
+    a.add_argument(
+        "--exit-code",
+        action="store_true",
+        help=f"exit {EXIT_UPDATES} when updates exist, 1 when the registries can't be reached",
+    )
 
     a = ms.add_parser("install", help="install modules (ID, ID@VERSION or 'ID>=1.2')")
     a.add_argument("specs", nargs="+", metavar="MODULE")
@@ -185,7 +193,10 @@ def cmd_modules(root: Root, args: argparse.Namespace) -> int:
                 print("everything is up to date")
             _print_plan(plan)
             _remember_check(root, [c.id for c in plan.changes] + [r.id for r in plan.runtime])
-            _warn_catalog(m)
+            stale = _warn_catalog(m)
+            if args.exit_code:
+                # for installers and scripts: cached data could hide updates, so it counts as failed
+                return 1 if stale else EXIT_UPDATES if plan else 0
         case "install" | "update":
             if action == "install":
                 plan = m.plan_install(args.specs)
@@ -317,12 +328,14 @@ def _info(m, module_id: str) -> int:  # type: ignore[no-untyped-def]
     return 0
 
 
-def _warn_catalog(m) -> None:  # type: ignore[no-untyped-def]
+def _warn_catalog(m) -> bool:  # type: ignore[no-untyped-def]
+    """Prints the catalog's warnings; True when some source was served from the offline cache."""
     cat = m.catalog()
     for w in cat.warnings:
         print(f"{PROG}: warning: {w}", file=sys.stderr)
     if cat.stale:
         print(f"{PROG}: offline: using cached data for {', '.join(cat.stale)}", file=sys.stderr)
+    return bool(cat.stale)
 
 
 def _source(root: Root, m, args: argparse.Namespace) -> int:  # type: ignore[no-untyped-def]
