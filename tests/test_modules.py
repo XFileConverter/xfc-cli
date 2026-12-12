@@ -146,7 +146,21 @@ class Registry:
             for mid, e in self.modules.items()
             for c in e["releases"][0]["manifest"]["xfc"]["conversions"]
         ]
-        index = {"schema": 1, "modules": self.modules, "formats": {}, "conversions": conversions}
+        formats = {
+            f["id"]: {
+                "internal": False,
+                "extensions": f.get("extensions", []),
+                "declared_by": [mid],
+            }
+            for mid, e in self.modules.items()
+            for f in e["releases"][0]["manifest"]["xfc"]["formats"]
+        }
+        index = {
+            "schema": 1,
+            "modules": self.modules,
+            "formats": formats,
+            "conversions": conversions,
+        }
         self.files["/index.json"] = json.dumps(index).encode()
 
 
@@ -252,7 +266,24 @@ def test_no_route_hint(root: Path, registry: Registry, tmp_path: Path, capsys) -
     assert run(["convert", str(src), "-t", "text/x-rev"]) == 1
     text = out(capsys)
     assert "no conversion route" in text
-    assert "install conv.rev to convert text/plain → text/x-rev" in text
+    assert "install conv.rev for text/plain → text/x-rev: xfc-cli modules install conv.rev" in text
+
+
+def test_hint_with_no_converter_installed(
+    root: Path, registry: Registry, tmp_path: Path, capsys
+) -> None:  # type: ignore[no-untyped-def]
+    # nothing installed knows .txt or "rev": the registry is asked by extension
+    registry.publish("conv.rev", "1.0.0")
+    src = tmp_path / "a.txt"
+    src.write_text("abc")
+    assert run(["convert", str(src), "-t", "rev"]) == 1
+    text = out(capsys)
+    assert "no installed module recognizes it" in text
+    assert "install conv.rev for text/plain → text/x-rev" in text
+    assert run(["routes", "txt", "rev"]) == 1
+    assert "xfc-cli modules install conv.rev" in out(capsys)
+    assert run(["convert", str(src), "-t", "nothing-knows-this"]) == 1
+    assert "install conv.rev for text/plain:" in out(capsys)
 
 
 def test_sources_and_secrets(root: Path, capsys, monkeypatch) -> None:  # type: ignore[no-untyped-def]

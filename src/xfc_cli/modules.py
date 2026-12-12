@@ -22,7 +22,7 @@ from typing import Any
 from xfc_core.errors import XfcError
 from xfc_core.root import Root, atomic_write
 
-PROG = "xfc"
+PROG = "xfc-cli"
 
 
 def add_parser(sub: Any) -> None:
@@ -429,17 +429,54 @@ class UpdateNotice:
             )
 
 
-def install_hint(root: Root, source: str, target: str) -> str | None:
-    """'install conv.x' when a registry module converts ``source`` → ``target`` directly."""
+def registry_formats(catalog: Any, text: str | None) -> set[str]:
+    """File formats of the registries that ``text`` names: a format id, an extension (with or
+    without the dot) or a file name."""
+    if not text:
+        return set()
+    t = text.lower().strip()
+    if t in catalog.formats or any(
+        t in c.get("from", []) or t in c.get("to", []) for c in catalog.conversions
+    ):
+        return {t}
+    names = [t.lstrip(".")]
+    parts = t.rsplit("/", 1)[-1].split(".")[1:]
+    names += [".".join(parts[i:]) for i in range(len(parts))]  # a.tar.gz -> tar.gz, gz
+    for name in names:
+        found = {
+            fid
+            for fid, f in catalog.formats.items()
+            if not f.get("internal") and name in (f.get("extensions") or [])
+        }
+        if found:
+            return found
+    return set()
+
+
+def install_hint(root: Root, source: str | None, target: str | None) -> str | None:
+    """'install conv.x' when registry modules that aren't installed would read ``source`` and
+    write ``target``. Each may be a format id, an extension or a file name."""
     try:
         m = _manager(root)
-        providers = m.catalog().providers(source, target)
+        cat = m.catalog()
+        installed = set(m.state().active())
     except Exception:  # noqa: BLE001 - only a hint
         return None
-    installed = m.state().active()
-    providers = [p for p in providers if p not in installed]
-    if not providers:
+    src, tgt = registry_formats(cat, source), registry_formats(cat, target)
+    if not src and not tgt:
         return None
-    return f"install {' or '.join(providers)} to convert {source} → {target}: " + (
-        f"xfc modules install {providers[0]}"
-    )
+    readers = {c["module"] for c in cat.conversions if src & set(c.get("from", []))}
+    writers = {c["module"] for c in cat.conversions if tgt & set(c.get("to", []))}
+    need_read = bool(src) and not readers & installed
+    need_write = bool(tgt) and not writers & installed
+    both = sorted((readers & writers) - installed) if need_read and need_write else []
+    picks = both[:1]
+    if not picks:
+        if need_read and readers - installed:
+            picks.append(min(readers - installed))
+        if need_write and writers - installed and not (writers & set(picks)):
+            picks.append(min(writers - installed))
+    if not picks:
+        return None
+    what = " → ".join("/".join(sorted(ids)) for ids in (src, tgt) if ids)
+    return f"install {' and '.join(picks)} for {what}: {PROG} modules install {' '.join(picks)}"

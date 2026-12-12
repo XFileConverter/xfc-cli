@@ -16,13 +16,13 @@ from pathlib import Path
 
 from xfc_core import config as xconfig
 from xfc_core.engine import ConversionReport, Engine, ProgressEvent
-from xfc_core.errors import NoRouteError, XfcError
+from xfc_core.errors import DetectionError, NoRouteError, UnknownFormatError, XfcError
 from xfc_core.root import Root
 from xfc_core.secrets import is_reference
 
 from . import modules as mod_cmds
 
-PROG = "xfc"
+PROG = "xfc-cli"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -109,9 +109,14 @@ def run(argv: Sequence[str] | None = None) -> int:
             return cmd_config(root, args)
         with Engine(root) as engine:
             return COMMANDS[args.command](engine, args)
-    except NoRouteError as e:
+    except (NoRouteError, UnknownFormatError) as e:  # from 'routes'
         print(f"{PROG}: error: {e}", file=sys.stderr)
-        hint = mod_cmds.install_hint(root, e.source, e.target)
+        if isinstance(e, NoRouteError):
+            hint = mod_cmds.install_hint(root, e.source, e.target)
+        else:
+            hint = mod_cmds.install_hint(
+                root, getattr(args, "source", None), getattr(args, "target", None)
+            )
         if hint:
             print(f"{PROG}: {hint}", file=sys.stderr)
         return 1
@@ -208,10 +213,13 @@ def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
             except XfcError as e:
                 progress.clear()
                 print(f"{PROG}: {name}: {e}", file=sys.stderr)
+                hint = None
                 if isinstance(e, NoRouteError):
                     hint = mod_cmds.install_hint(engine.root, e.source, e.target)
-                    if hint:
-                        print(f"{PROG}: {hint}", file=sys.stderr)
+                elif isinstance(e, (DetectionError, UnknownFormatError)):
+                    hint = mod_cmds.install_hint(engine.root, args.source or name, args.to)
+                if hint:
+                    print(f"{PROG}: {hint}", file=sys.stderr)
                 failures += 1
                 continue
             except KeyboardInterrupt:

@@ -86,8 +86,8 @@ dev = [
 
 [[package]]
 name = "xfc-core"
-version = "0.5.0"
-source = { git = "https://github.com/XFileConverter/xfc-core?branch=main#6b4536ca9bf21a52e391c323c29dd2f108ce41c5" }
+version = "0.5.1"
+source = { git = "https://github.com/XFileConverter/xfc-core?branch=main#853171b46b759e1aad82a1948d534f8cd9b76629" }
 
 [[package]]
 name = "xfc-manager"
