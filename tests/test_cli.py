@@ -218,6 +218,7 @@ def test_status_line(monkeypatch: pytest.MonkeyPatch) -> None:
 
     buf = Tty()
     monkeypatch.setattr(sys, "stderr", buf)
+    monkeypatch.setattr(term, "_enable_windows_vt", lambda stream: True)  # no real console here
     monkeypatch.setenv("FORCE_COLOR", "1")
     monkeypatch.delenv("NO_COLOR", raising=False)
     term.setup("auto")
