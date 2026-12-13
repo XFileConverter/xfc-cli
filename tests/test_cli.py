@@ -248,6 +248,104 @@ class Tty(io.StringIO):
         return True
 
 
+class FakeNotice:
+    """Stands in for the update notice: records how the command ended."""
+
+    calls: list[bool] = []
+
+    def __init__(self, root: object) -> None:
+        pass
+
+    def finish(self, ask: bool = False) -> None:
+        FakeNotice.calls.append(ask)
+
+
+@pytest.fixture
+def notice(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    from xfc_cli import modules as mod_cmds
+
+    FakeNotice.calls = []
+    monkeypatch.setattr(mod_cmds, "UpdateNotice", FakeNotice)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)  # the notice needs a terminal
+    return FakeNotice.calls
+
+
+def test_ask_setting_applies_in_the_same_run(root: Path, notice: list[bool]) -> None:
+    import tomllib
+
+    # entry.cli itself, installed, with its real settings
+    repo = Path(__file__).resolve().parent.parent
+    manifest = tomllib.loads((repo / "pyproject.toml").read_text())
+    manifest["tool"]["xfc"]["requires"] = {"xfc.core": ">=0"}
+    version = manifest["project"]["version"]
+    mod = root / "modules" / "entry" / "cli" / version
+    (mod / "src" / "xfc_cli").mkdir(parents=True)
+    (mod / "pyproject.toml").write_text(tomlw.dumps(manifest))
+    state = json.loads((root / "state" / "installed.json").read_text())
+    state["modules"]["entry.cli"] = {"active": {"version": version, "source": "registry:test"}}
+    (root / "state" / "installed.json").write_text(json.dumps(state))
+
+    assert run(["formats"]) == 0
+    assert run(["config", "set", "entry.cli", "ask_to_update", "false"]) == 0
+    assert notice == [True, False]  # not asked right after saying "don't ask"
+    assert run(["config", "set", "entry.cli", "ask_to_update", "true"]) == 0
+    assert notice[-1] is True
+
+
+def test_no_question_before_a_traceback(
+    root: Path, notice: list[bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xfc_cli import main
+
+    def boom(engine: object, args: object) -> int:
+        raise RuntimeError("bug")
+
+    monkeypatch.setitem(main.COMMANDS, "formats", boom)
+    with pytest.raises(RuntimeError):
+        run(["formats"])
+    assert notice == []
+
+
+def test_non_utf8_file_name(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from xfc_cli import main
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX file names are bytes")
+    name = os.fsdecode(str(tmp_path).encode() + b"/caf\xe9.txt")  # Latin-1, not UTF-8
+    try:
+        Path(name).write_text("hello")
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("the file system wants valid names")
+    assert run(["detect", name]) == 0
+    text = capsys.readouterr().out
+    assert "caf\\udce9.txt" in text and "text/plain" in text
+    # the report after a conversion (a fake one: the name only matters for printing)
+    out_name = Path(name).with_suffix(".out")
+    out_name.write_text(">hello")
+
+    class Report:
+        detection = type("D", (), {"format": "text/plain"})()
+        target, outputs, seconds = "text/x-out", [out_name], 0.1
+
+    monkeypatch.setattr(main, "COMMANDS", {**main.COMMANDS, "detect": lambda e, a: 0})
+    assert run(["detect", name]) == 0  # sets the streams up as a real run does
+    main._print_report(name, Path(name), Report())  # type: ignore[arg-type]
+    assert "caf\\udce9.out" in capsys.readouterr().out
+
+
+def test_broken_pipe(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Closed(io.StringIO):
+        def write(self, s: str) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(sys, "stdout", Closed())
+    assert run(["formats"]) == 1  # no traceback
+
+
 def test_confirm_asks_on_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
     from xfc_cli import term
 

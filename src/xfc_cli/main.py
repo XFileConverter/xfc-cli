@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import shutil
 import sys
 import tempfile
@@ -144,7 +145,36 @@ def settings(root: Root) -> dict[str, Any]:
     return values
 
 
+def _lenient_output() -> None:
+    """File names that aren't valid UTF-8 come in as surrogate escapes (and a Windows console or
+    pipe may not encode every character): print them as backslash escapes instead of failing
+    after the work is done."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")  # type: ignore[union-attr]
+        except (AttributeError, ValueError, OSError):  # not a TextIOWrapper, or closed
+            pass
+
+
 def run(argv: Sequence[str] | None = None) -> int:
+    _lenient_output()
+    try:
+        code = _run(argv)
+        sys.stdout.flush()  # a closed pipe shows here, not at exit with a traceback
+        return code
+    except BrokenPipeError:
+        # the reader went away ('formats | head -1'): Python's documented recipe, so that the
+        # interpreter's final flush doesn't complain either. Exit status 1 on every platform
+        # (the Python docs' choice; a shell reports a SIGPIPE death as 141 instead).
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except (OSError, ValueError):  # stdout has no file descriptor (tests, embedding)
+            pass
+        return 1
+
+
+def _run(argv: Sequence[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     term.setup(args.color or "auto")
@@ -153,20 +183,34 @@ def run(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 0
-    notice = None
-    ask = False
-    engine: Engine | None = None
-    root: Root | None = None
     try:
         root = Root.from_env()
-        conf = settings(root)
-        if args.color is None and conf["color"] != "auto":
-            term.setup(conf["color"])
+    except XfcError as e:
+        term.error(str(e))
+        return 1
+    conf = settings(root)
+    if args.color is None and conf["color"] != "auto":
+        term.setup(conf["color"])
+    notice = None
+    ask = False
+    if args.command != "modules" and not getattr(args, "quiet", False) and sys.stderr.isatty():
+        notice = mod_cmds.UpdateNotice(root)
+        ask = conf["ask_to_update"]
+    # the notice only follows a normal end (an error the CLI reports counts): never before a
+    # traceback or after Ctrl+C
+    code = _command(root, args)
+    if notice is not None:
+        if args.command == "config":  # it may just have changed ask_to_update
+            ask = settings(root)["ask_to_update"]
+        notice.finish(ask=ask and code != 130)
+    return code
+
+
+def _command(root: Root, args: argparse.Namespace) -> int:
+    engine: Engine | None = None
+    try:
         if args.command == "modules":
             return mod_cmds.cmd_modules(root, args)
-        if not getattr(args, "quiet", False) and sys.stderr.isatty():
-            notice = mod_cmds.UpdateNotice(root)
-            ask = conf["ask_to_update"]
         if args.command == "config":
             return cmd_config(root, args)
         with Engine(root) as engine:
@@ -174,10 +218,10 @@ def run(argv: Sequence[str] | None = None) -> int:
     except (NoRouteError, UnknownFormatError) as e:  # from 'routes'
         term.error(str(e))
         if isinstance(e, NoRouteError):
-            hint = mod_cmds.install_hint(root, e.source, e.target) if root else None
+            hint = mod_cmds.install_hint(root, e.source, e.target)
         else:
             source, target = getattr(args, "source", None), getattr(args, "target", None)
-            hint = mod_cmds.install_hint(root, source, target) if root else None
+            hint = mod_cmds.install_hint(root, source, target)
             if not hint and engine is not None:
                 hint = suggest(engine.catalog, source, target)
         if hint:
@@ -187,13 +231,9 @@ def run(argv: Sequence[str] | None = None) -> int:
         term.error(str(e))
         return 1
     except KeyboardInterrupt:
-        ask = False
         print(file=sys.stderr)
         term.note(term.err("interrupted", "yellow"))
         return 130
-    finally:
-        if notice is not None:
-            notice.finish(ask=ask)
 
 
 def cmd_version() -> int:
