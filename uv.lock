@@ -113,10 +113,10 @@ dev = [
 
 [[package]]
 name = "xfc-core"
-version = "0.5.1"
-source = { git = "https://github.com/XFileConverter/xfc-core?branch=main#853171b46b759e1aad82a1948d534f8cd9b76629" }
+version = "1.0.0"
+source = { git = "https://github.com/XFileConverter/xfc-core?branch=main#1ca627892b1e807dda9a2269dc8afbfb0cccdb22" }
 
 [[package]]
 name = "xfc-manager"
-version = "0.3.0"
-source = { git = "https://github.com/XFileConverter/xfc-manager?branch=main#8a4f75952aa0acb34f59b8c7964c7c291b304ae8" }
+version = "1.0.0"
+source = { git = "https://github.com/XFileConverter/xfc-manager?branch=main#d17b3d5c9427305a0cc08ef1fdb86a2fdb854f92" }

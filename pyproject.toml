@@ -39,8 +39,8 @@ kind = "entrypoint"
 platforms = ["linux", "macos", "windows"]
 
 [tool.xfc.requires]
-"xfc.core" = ">=0.5,<1"
-"xfc.manager" = ">=0.3,<1"
+"xfc.core" = ">=1.0,<2"
+"xfc.manager" = ">=1.0,<2"
 
 [tool.xfc.entrypoint]
 launcher = "xfc-cli"
