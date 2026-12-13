@@ -353,28 +353,26 @@ def test_update_prompt(root: Path, registry: Registry, capsys, monkeypatch) -> N
     (root / "cache" / "xfc.manager" / "update-check.json").unlink()
     capsys.readouterr()
     monkeypatch.setattr(mod_cmds, "_interactive", lambda: True)
-    answers = iter(["n", "y"])
-    asked: list[str] = []
-
-    def fake_input(prompt: str) -> str:
-        asked.append(prompt)
-        return next(answers)
-
-    monkeypatch.setattr("builtins.input", fake_input)
+    answers = io.StringIO("n\ny\n")
+    monkeypatch.setattr("sys.stdin", answers)
     notice = mod_cmds.UpdateNotice(mod_cmds.Root(root))
     notice.finish(ask=True)  # declined
-    text = out(capsys)
-    assert len(asked) == 1 and "Install now?" in asked[0]
-    assert "conv.rev  1.0.0 → 1.1.0" in text and "ask_to_update false" in text
+    c = capsys.readouterr()
+    assert answers.tell() == 2
+    # the question and everything around it go to stderr: stdout is the command's output
+    assert c.out == ""
+    assert "Install now? [y/N]" in c.err
+    assert "conv.rev  1.0.0 → 1.1.0" in c.err and "ask_to_update false" in c.err
     # the same version is not asked about again: one line instead
     mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=True)
-    assert len(asked) == 1 and "1 update available" in out(capsys)
-    # a newer version asks again; yes installs it
+    assert answers.tell() == 2 and "1 update available" in out(capsys)
+    # a newer version asks again; yes installs it, reporting on stderr
     registry.publish("conv.rev", "1.2.0")
     (root / "cache" / "xfc.manager" / "update-check.json").unlink()
     mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=True)
-    assert len(asked) == 2
-    assert "installed conv.rev@1.2.0" in out(capsys)
+    c = capsys.readouterr()
+    assert answers.tell() == 4
+    assert c.out == "" and "installed conv.rev@1.2.0" in c.err
     # nothing left to announce
     mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=True)
     assert out(capsys) == ""
@@ -387,6 +385,74 @@ def test_update_prompt_off(root: Path, registry: Registry, capsys, monkeypatch) 
     (root / "cache" / "xfc.manager" / "update-check.json").unlink()
     capsys.readouterr()
     monkeypatch.setattr(mod_cmds, "_interactive", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked"))
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))  # reading it would answer "no"
     mod_cmds.UpdateNotice(mod_cmds.Root(root)).finish(ask=False)
-    assert "1 update available: xfc-cli modules update" in out(capsys)
+    text = out(capsys)
+    assert "1 update available: xfc-cli modules update" in text and "Install now?" not in text
+
+
+def _record(root: Path) -> dict:
+    return json.loads((root / "cache" / "xfc.manager" / "update-check.json").read_text())
+
+
+def test_failed_update_stays_pending(root: Path, capsys) -> None:  # type: ignore[no-untyped-def]
+    from types import SimpleNamespace as NS
+
+    r = mod_cmds.Root(root)
+    found = [("conv.a", "1.0.0", "2.0.0"), ("conv.b", "1.0.0", "2.0.0"), ("conv.c", None, "3.0")]
+    mod_cmds._remember_check(r, found)
+    plan = NS(
+        changes=[
+            NS(id="conv.a", current="1.0.0", version="2.0.0"),
+            NS(id="conv.b", current="1.0.0", version="2.0.0"),
+        ],
+        runtime=[],
+        held_back={},
+    )
+
+    class Manager:
+        def stage(self, plan, progress):  # type: ignore[no-untyped-def]
+            return NS(staged=["conv.a@2.0.0"], failed={"conv.b": "download failed"}, warnings=[])
+
+        def activate(self, ids, live_ok):  # type: ignore[no-untyped-def]
+            return NS(activated=[f"{i}@2.0.0" for i in ids], deferred={})
+
+    assert mod_cmds._apply(r, Manager(), plan) == 1
+    assert "download failed" in out(capsys)
+    # conv.b failed and conv.c wasn't part of this update: both still pending
+    assert _record(root)["updates"] == ["conv.b", "conv.c"]
+    assert mod_cmds.UpdateNotice(r).updates == ["conv.b", "conv.c"]
+
+
+def test_late_background_check_is_discarded(root: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
+    release = threading.Event()
+    calls: list[str] = []
+
+    class Manager:
+        config = {"check_interval_hours": 24}
+
+        def check_updates(self):  # type: ignore[no-untyped-def]
+            calls.append("check")
+            release.wait(10)
+            return [type("U", (), {"id": "conv.x", "current": None, "target": "9.0"})()]
+
+    monkeypatch.setattr(mod_cmds, "_manager", lambda root: Manager())
+    monkeypatch.setattr(mod_cmds, "_interactive", lambda: True)
+    monkeypatch.setattr(mod_cmds, "update_now", lambda *a, **k: pytest.fail("updated"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+    r = mod_cmds.Root(root)
+    mod_cmds._remember_check(r, [("conv.a", "1.0.0", "2.0.0")])
+    data = _record(root)
+    data["checked_at"] = 0  # due
+    (root / "cache" / "xfc.manager" / "update-check.json").write_text(json.dumps(data))
+    notice = mod_cmds.UpdateNotice(r)
+    monkeypatch.setattr(notice, "WAIT", 0.05)
+    notice.finish(ask=True)  # the check is still running: no question, the old news only
+    text = out(capsys)
+    assert "Install now?" not in text and "1 update available" in text
+    before = _record(root)
+    release.set()
+    assert notice.thread is not None
+    notice.thread.join(5)
+    assert calls == ["check"]
+    assert _record(root) == before  # the late result didn't overwrite the record

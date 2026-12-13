@@ -137,12 +137,18 @@ def note(text: str) -> None:
 
 
 def confirm(question: str, default: bool) -> bool:
-    """Asks on the terminal; an empty answer means ``default``."""
+    """Asks on the terminal; an empty answer means ``default``, end of input means no.
+
+    The question goes to stderr (``input()`` would write it to stdout, into a redirected or piped
+    output) and the answer is read from stdin."""
     choices = "[Y/n]" if default else "[y/N]"
-    try:
-        answer = input(f"{err(question, 'bold')} {choices} ").strip().lower()
-    except EOFError:
+    sys.stderr.write(f"{err(question, 'bold')} {choices} ")
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if not line:  # end of input
+        sys.stderr.write("\n")
         return False
+    answer = line.strip().lower()
     if not answer:
         return default
     return answer in ("y", "yes")

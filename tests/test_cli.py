@@ -236,3 +236,39 @@ def test_status_line(monkeypatch: pytest.MonkeyPatch) -> None:
         status.update(0.25)
     line = buf.getvalue().split("\r")[1]
     assert "\033" not in line and len(line) < 300 and "…" in line
+
+
+# ---- regressions ------------------------------------------------------------------------------
+
+
+class Tty(io.StringIO):
+    encoding = "utf-8"
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_confirm_asks_on_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xfc_cli import term
+
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    term.setup("never")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("y\n\n"))
+    assert term.confirm("Install now?", default=False) is True
+    assert term.confirm("Install now?", default=True) is True  # empty answer: the default
+    assert term.confirm("Install now?", default=True) is False  # end of input: no
+    assert out.getvalue() == ""
+    assert err.getvalue().count("Install now?") == 3
+
+
+def test_interactive_needs_stdout_on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xfc_cli import modules as mod_cmds
+
+    monkeypatch.setattr(sys, "stdin", Tty())
+    monkeypatch.setattr(sys, "stderr", Tty())
+    monkeypatch.setattr(sys, "stdout", Tty())
+    assert mod_cmds._interactive()
+    monkeypatch.setattr(sys, "stdout", io.StringIO())  # 'formats > list.txt', '-o - > out.webp'
+    assert not mod_cmds._interactive()

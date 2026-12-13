@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from xfc_core.errors import XfcError
 from xfc_core.root import Root, atomic_write
@@ -180,9 +180,14 @@ class StageProgress:
         self.status.stop()
 
 
-def _print_plan(plan) -> None:  # type: ignore[no-untyped-def]
-    """``  id: old → new (reason)``: the format installers show to their users as it is."""
-    p = term.out
+def _painter(file: TextIO | None) -> term.Painter:
+    return term.err if file is sys.stderr else term.out
+
+
+def _print_plan(plan, file: TextIO | None = None) -> None:  # type: ignore[no-untyped-def]
+    """``  id: old → new (reason)``: the format installers show to their users as it is.
+    ``file`` defaults to stdout."""
+    p = _painter(file)
     rows = [
         (c.id, str(c.current) if c.current else None, str(c.version), c.reason)
         for c in plan.changes
@@ -190,13 +195,14 @@ def _print_plan(plan) -> None:  # type: ignore[no-untyped-def]
     rows += [(rc.id, rc.current, rc.version, "runtime") for rc in plan.runtime]
     for mid, cur, new, why in rows:
         was = f"{cur} {p.arrow} " if cur else ""
-        print(f"  {p(mid, 'bold')}: {was}{p(new, 'green')} {p(f'({why})', 'dim')}")
+        print(f"  {p(mid, 'bold')}: {was}{p(new, 'green')} {p(f'({why})', 'dim')}", file=file)
     for mid, why in plan.held_back.items():
-        print(f"  {p(mid, 'bold')}: {p(f'held back ({why})', 'yellow')}")
+        print(f"  {p(mid, 'bold')}: {p(f'held back ({why})', 'yellow')}", file=file)
 
 
-def _apply(root: Root, m, plan) -> int:  # type: ignore[no-untyped-def]
-    """Stages and activates ``plan`` with a progress line; prints the outcome."""
+def _apply(root: Root, m, plan, file: TextIO | None = None) -> int:  # type: ignore[no-untyped-def]
+    """Stages and activates ``plan`` with a progress line; prints the outcome to ``file``
+    (default stdout)."""
     progress = StageProgress(len(plan.changes) + len(plan.runtime))
     try:
         staged = m.stage(plan, progress)
@@ -205,17 +211,28 @@ def _apply(root: Root, m, plan) -> int:  # type: ignore[no-untyped-def]
     done = [r.split("@")[0] for r in staged.staged]
     with _busy("activating"):
         activated = m.activate(done, live_ok=True)
-    _remember_check(root, [])
-    return _report(staged, activated)
+    _remember_pending(root, plan, done)
+    return _report(staged, activated, file)
 
 
-def _report(staged, activated) -> int:  # type: ignore[no-untyped-def]
-    p = term.out
+def _remember_pending(root: Root, plan, done: list[str]) -> None:  # type: ignore[no-untyped-def]
+    """After an update: the check record keeps what is still pending, i.e. the planned updates
+    that failed to stage and the recorded ones this update didn't touch (``update ID`` updates
+    only some); what was staged is gone from it."""
+    installed = set(done)
+    pending = [f for f in _plan_updates(plan) if f[0] not in installed]
+    planned = {f[0] for f in pending} | installed
+    pending += [f for f in _recorded(_read_check(root)) if f[0] not in planned]
+    _remember_check(root, pending)
+
+
+def _report(staged, activated, file: TextIO | None = None) -> int:  # type: ignore[no-untyped-def]
+    p = _painter(file)
     for ref in activated.activated:
         mark = p(p.ok, "green", "bold") + " " if p.enabled else ""
-        print(f"{mark}installed {p(ref, 'bold')}")
+        print(f"{mark}installed {p(ref, 'bold')}", file=file)
     for mid, why in activated.deferred.items():
-        print(f"staged {p(mid, 'bold')}: it becomes active at the next start ({why})")
+        print(f"staged {p(mid, 'bold')}: it becomes active at the next start ({why})", file=file)
     for w in staged.warnings:
         term.warning(w)
     for mid, err in staged.failed.items():
@@ -470,6 +487,16 @@ def _read_check(root: Root) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _recorded(data: dict[str, Any]) -> Found:
+    """The updates a check record lists."""
+    versions = data.get("versions") or {}
+    found: Found = []
+    for mid in data.get("updates", []):
+        cur, new = (versions.get(mid) or [None, "?"])[:2]
+        found.append((mid, cur, new))
+    return found
+
+
 def _remember_check(root: Root, found: Found, asked: list[str] | None = None) -> None:
     """Records a check: ``updates`` (ids), their ``versions`` and the ``asked`` updates
     ("id@version" the user already answered; kept while they are still the available ones)."""
@@ -489,23 +516,29 @@ def _remember_check(root: Root, found: Found, asked: list[str] | None = None) ->
 
 
 def _interactive() -> bool:
-    return sys.stdin.isatty() and sys.stderr.isatty()
+    """A person at a terminal: stdin, stderr and stdout. With stdout redirected or piped
+    (``convert … -o - > out.webp``, ``formats | less``) the command doesn't ask."""
+    return all(term._isatty(s) for s in (sys.stdin, sys.stderr, sys.stdout))
 
 
 class UpdateNotice:
     """Starts a background check when the last one is older than the configured interval. At the
     end of the command, when the last known check found updates, it asks whether to install them
-    (once per new version, on a terminal) or prints one line."""
+    (once per new version, on a terminal) or prints one line.
+
+    A check still running when the command ends is not waited for longer than ``WAIT`` seconds;
+    its result is then discarded (the next command checks again) and nothing is asked, so it never
+    overwrites what ``finish`` recorded nor runs alongside an update."""
+
+    WAIT = 2.0
 
     def __init__(self, root: Root) -> None:
         self.root = root
         self.thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._finished = False
         data = _read_check(root)
-        versions = data.get("versions") or {}
-        self.found: Found = []
-        for mid in data.get("updates", []):
-            cur, new = (versions.get(mid) or [None, "?"])[:2]
-            self.found.append((mid, cur, new))
+        self.found: Found = _recorded(data)
         try:
             m = _manager(root)
             hours = int(m.config.get("check_interval_hours", 24))
@@ -531,13 +564,20 @@ class UpdateNotice:
             ]
         except Exception:  # noqa: BLE001 - a background check never disturbs the command
             return
-        self.found = found
-        _remember_check(self.root, found)
+        with self._lock:
+            if self._finished:  # too late: the command has ended
+                return
+            self.found = found
+            _remember_check(self.root, found)
 
     def finish(self, ask: bool = False) -> None:
         if self.thread is not None:
-            self.thread.join(timeout=2.0)
-        found = self.found
+            self.thread.join(timeout=self.WAIT)
+        with self._lock:
+            self._finished = True
+            found = self.found
+        if self.thread is not None and self.thread.is_alive():
+            ask = False  # still checking: don't update alongside it
         if not found:
             return
         refs = [f"{mid}@{new}" for mid, _, new in found]
@@ -575,7 +615,7 @@ class UpdateNotice:
             )
             return
         try:
-            update_now(self.root)
+            update_now(self.root, file=sys.stderr)  # stdout carries the command's own output
         except XfcError as e:
             term.error(str(e))
         except KeyboardInterrupt:
@@ -583,16 +623,17 @@ class UpdateNotice:
             term.note(p(f"update interrupted; run it again with: {PROG} modules update", "yellow"))
 
 
-def update_now(root: Root) -> int:
-    """``modules update`` without the question (the user just said yes)."""
+def update_now(root: Root, file: TextIO | None = None) -> int:
+    """``modules update`` without the question (the user just said yes); prints to ``file``
+    (default stdout)."""
     m = _manager(root)
     with _busy("checking for updates"):
         plan = m.plan_update(None)
     if not plan:
-        print("everything is up to date")
+        print("everything is up to date", file=file)
         return 0
-    _print_plan(plan)
-    return _apply(root, m, plan)
+    _print_plan(plan, file)
+    return _apply(root, m, plan, file)
 
 
 def registry_formats(catalog: Any, text: str | None) -> set[str]:
