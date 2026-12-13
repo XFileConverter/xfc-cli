@@ -337,6 +337,42 @@ def test_non_utf8_file_name(
     assert "caf\\udce9.out" in capsys.readouterr().out
 
 
+def test_same_output_twice_in_one_run(
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "x.txt").write_text("first")
+    (tmp_path / "b" / "x.txt").write_text("second")
+    outdir = tmp_path / "outs"
+    outdir.mkdir()
+    args = [str(tmp_path / "a" / "x.txt"), str(tmp_path / "b" / "x.txt"), "-o", str(outdir)]
+    assert run(["convert", *args, "-t", "out", "--overwrite"]) == 1
+    err = capsys.readouterr().err
+    assert "is already the output of" in err and "1 converted, 1 failed" in err
+    assert (outdir / "x.out").read_text() == ">first"  # not replaced by the second input
+    # two inputs with one stem, next to each other
+    (tmp_path / "y.txt").write_text("one")
+    (tmp_path / "y.dat").write_text("two")
+    both = [str(tmp_path / "y.txt"), str(tmp_path / "y.dat")]
+    assert run(["convert", *both, "-f", "txt", "-t", "out"]) == 1
+    assert (tmp_path / "y.out").read_text() == ">one"
+    assert "is already the output of" in capsys.readouterr().err
+
+
+def test_output_with_trailing_separator_is_a_directory(root: Path, txt: Path) -> None:
+    import os
+
+    newdir = txt.parent / "new" / "dir"
+    assert run(["convert", str(txt), "-t", "out", "-o", str(newdir) + os.sep, "-q"]) == 0
+    assert (newdir / "note.out").read_text() == ">hello"
+    other = txt.parent / "several"
+    b = txt.parent / "b.txt"
+    b.write_text("b")
+    assert run(["convert", str(txt), str(b), "-t", "out", "-o", f"{other}{os.sep}", "-q"]) == 0
+    assert sorted(p.name for p in other.iterdir()) == ["b.out", "note.out"]
+
+
 def test_broken_pipe(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class Closed(io.StringIO):
         def write(self, s: str) -> int:

@@ -285,10 +285,25 @@ def _progress_detail(e: ProgressEvent) -> str:
     return f" {dot} ".join(parts)
 
 
+def _names_directory(path: str) -> bool:
+    """``out/`` (or ``out\\`` on Windows): the user means a directory, existing or not."""
+    return path.endswith(tuple(s for s in (os.sep, os.altsep) if s))
+
+
+def _key(path: Path) -> str:
+    """Compares output paths: absolute, symlinks resolved, case folded where the OS does."""
+    return os.path.normcase(str(path.resolve()))
+
+
 def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
     options = _parse_options(args.opt)
     to_stdout = args.output == "-"
     total = len(args.inputs)
+    if args.output and not to_stdout and _names_directory(args.output):
+        try:
+            Path(args.output).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise XfcError(f"can't create the directory {args.output}: {e.strerror or e}") from e
     if total > 1:
         if to_stdout:
             raise XfcError("several inputs can't all go to stdout")
@@ -298,6 +313,7 @@ def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
     cancel = threading.Event()
     done = failures = 0
     started = time.monotonic()
+    written: dict[str, str] = {}  # output path (_key) -> the input it came from, in this run
 
     def on_progress(e: ProgressEvent) -> None:
         status.update(e.overall, _progress_detail(e))
@@ -321,6 +337,20 @@ def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
                 else:
                     dest = None
                 label = f"[{n + 1}/{total}] {name}" if total > 1 else name
+                try:
+                    planned = _planned_output(engine, src, args.to, dest)
+                except XfcError:  # an unknown target: convert reports it
+                    planned = None
+                if planned is not None and _key(planned) in written:
+                    # even with --overwrite: it would silently replace this run's own result
+                    term.error(
+                        f"{_shown(planned)} is already the output of "
+                        f"{written[_key(planned)]} (give the inputs different names, "
+                        "or convert them one by one)",
+                        prefix=name,
+                    )
+                    failures += 1
+                    continue
                 status.start(label, f"starting{term.err.ellipsis}")
                 try:
                     report = engine.convert(
@@ -345,6 +375,9 @@ def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
                     raise
                 status.stop()
                 done += 1
+                if not to_stdout:
+                    for out in report.outputs:
+                        written[_key(out)] = name
                 if to_stdout:
                     for out in report.outputs:
                         with out.open("rb") as f:
@@ -364,6 +397,15 @@ def cmd_convert(engine: Engine, args: argparse.Namespace) -> int:
             parts.append(e(f"{failures} failed", "red", "bold"))
         term.note(f"{', '.join(parts)} in {term.duration(time.monotonic() - started)}")
     return 1 if failures else 0
+
+
+def _planned_output(engine: Engine, src: Path, target: str, dest: Path | None) -> Path | None:
+    """Where the engine will put the (single) output: ``dest``, or ``<stem>.<ext>`` in the
+    directory ``dest`` or next to ``src``."""
+    if dest is not None and not dest.is_dir():
+        return dest.absolute()
+    fmt = engine.catalog.find(target)
+    return engine.default_output(src.absolute(), fmt.id, dest.absolute() if dest else None)
 
 
 def _convert_failed(engine: Engine, args: argparse.Namespace, name: str, e: XfcError) -> None:
