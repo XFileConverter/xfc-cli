@@ -272,3 +272,18 @@ def test_interactive_needs_stdout_on_a_terminal(monkeypatch: pytest.MonkeyPatch)
     assert mod_cmds._interactive()
     monkeypatch.setattr(sys, "stdout", io.StringIO())  # 'formats > list.txt', '-o - > out.webp'
     assert not mod_cmds._interactive()
+
+
+def test_display_width(capsys: pytest.CaptureFixture[str]) -> None:
+    from xfc_cli import term
+
+    assert term.width("abc") == 3
+    assert term.width("日本") == 4
+    assert term.width("é") == 1  # e + combining acute
+    assert term.width(term._cut("日本語のファイル名.png", 9, "…")) <= 9
+    term.setup("never")
+    term.table([("NAME", "X"), ("日本", "1"), ("abcdef", "2")])
+    lines = capsys.readouterr().out.splitlines()
+    assert [term.width(line.split(" ")[0]) for line in lines] == [4, 4, 6]
+    # the second column starts in the same terminal column on every line
+    assert {term.width(line[: line.rindex(" ") + 1]) for line in lines} == {8}

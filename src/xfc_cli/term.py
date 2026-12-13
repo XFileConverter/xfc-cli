@@ -13,6 +13,7 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
 from typing import TextIO
 
 MODES = ("auto", "always", "never")
@@ -171,14 +172,30 @@ def duration(seconds: float) -> str:
     return f"{m}:{s:02d}" if m < 60 else f"{m // 60}:{m % 60:02d}:{s:02d}"
 
 
+def _char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def width(text: str) -> int:
+    """Columns ``text`` takes on a terminal: wide (CJK) characters count 2, combining marks 0."""
+    return sum(_char_width(ch) for ch in text)
+
+
+def pad(text: str, columns: int) -> str:
+    """``text`` padded with spaces to ``columns`` display columns (``str.ljust`` by width)."""
+    return text + " " * max(0, columns - width(text))
+
+
 def table(rows: list[tuple[str, ...]], painter: Painter | None = None) -> None:
     """Columns padded to their widest cell; the first row is the (dimmed) header."""
     if len(rows) <= 1:
         return
     p = painter or out
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    widths = [max(width(r[i]) for r in rows) for i in range(len(rows[0]))]
     for n, r in enumerate(rows):
-        cells = [c.ljust(w) for c, w in zip(r, widths, strict=True)]
+        cells = [pad(c, w) for c, w in zip(r, widths, strict=True)]
         line = "  ".join(cells).rstrip()
         if n == 0:
             line = p(line, "dim")
@@ -291,15 +308,15 @@ class Status:
         else:
             bar_plain = bar = pct = ""
         # fixed parts: "S " + label + "  " + bar + " " + pct + "  " + detail + "  " + clock
-        fixed = 2 + (len(bar_plain) + 1 + len(pct) + 2 if bar_plain else 0) + 2 + len(clock)
+        fixed = 2 + (width(bar_plain) + 1 + len(pct) + 2 if bar_plain else 0) + 2 + len(clock)
         room = cols - fixed
         label = self.label
         detail = self.detail
-        if room < len(label) + (2 + len(detail) if detail else 0):
+        if room < width(label) + (2 + width(detail) if detail else 0):
             label = _cut(label, max(8, room // 2), p.ellipsis)
-            room_detail = room - len(label) - 2
+            room_detail = room - width(label) - 2
             detail = _cut(detail, room_detail, p.ellipsis) if room_detail >= 4 else ""
-        if room < len(label):  # very narrow terminal: drop the bar
+        if room < width(label):  # very narrow terminal: drop the bar
             bar_plain = bar = pct = ""
             label = _cut(label, max(4, cols - 4 - len(clock)), p.ellipsis)
         parts = [p(spin, "cyan"), " ", p(label, "bold")]
@@ -310,15 +327,25 @@ class Status:
         parts += ["  ", p(clock, "dim")]
         line = "".join(parts)
         if not p.enabled:  # no escape codes at all: pad over the previous line
-            line = line[:cols].ljust(cols)
+            line = pad(_cut(line, cols, ""), cols)
         sys.stderr.write("\r" + line + ("\033[K" if p.enabled else ""))
         sys.stderr.flush()
         self.shown = True
 
 
-def _cut(text: str, width: int, ellipsis: str) -> str:
-    if len(text) <= width:
+def _cut(text: str, columns: int, ellipsis: str) -> str:
+    """``text`` cut to ``columns`` display columns, ending in ``ellipsis`` when it was cut."""
+    if width(text) <= columns:
         return text
-    if width <= len(ellipsis):
-        return text[:width]
-    return text[: width - len(ellipsis)] + ellipsis
+    if columns <= width(ellipsis):
+        ellipsis = ""
+    room = columns - width(ellipsis)
+    kept: list[str] = []
+    used = 0
+    for ch in text:
+        w = _char_width(ch)
+        if used + w > room:
+            break
+        kept.append(ch)
+        used += w
+    return "".join(kept) + ellipsis
